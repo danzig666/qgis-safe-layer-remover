@@ -5,10 +5,11 @@ layer (same id) into the same place:
 
 * the layer's own XML (restored with ``QgsProject.readLayer``, which keeps the layer id),
   plus a QLR file as a fallback,
-* its position in the layer tree,
+* its position and settings in the layer tree,
 * the data of memory layers (written to a temporary GeoPackage, not kept in RAM),
 * the project state QGIS drops together with the layer: relations, joins of other layers pointing to
-  it, map theme records, locked layer sets of layout maps and group layer membership.
+  it, map theme records, locked layer sets of layout maps, atlas coverage, layout attribute tables,
+  group layer membership, snapping, avoid overlap and terrain settings.
 
 Everything lives in a temporary folder that is deleted at the end of the session, when another
 project is opened, when the bin is emptied or when the plugin is unloaded.
@@ -17,12 +18,14 @@ project is opened, when the bin is emptied or when the plugin is unloaded.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import uuid
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Optional
+from urllib.parse import unquote
 
 from qgis.core import (
     QgsFeature,
@@ -31,6 +34,7 @@ from qgis.core import (
     QgsLayerTreeGroup,
     QgsLayerTreeLayer,
     QgsMapThemeCollection,
+    QgsPolymorphicRelation,
     QgsProject,
     QgsReadWriteContext,
     QgsRelation,
@@ -67,13 +71,20 @@ class BinEntry:
     group_path: list[str]
     index: int
     group_indices: list[int] = field(default_factory=list)  # position of each group of group_path
+    group_states: list[tuple] = field(default_factory=list)  # (checked, expanded, exclusive) of those groups
+    removal_no: int = 0                              # positions of a later removal were read later
+    in_tree: bool = True                             # False: the layer is not shown in the Layers panel
     visible: bool = True
+    expanded: bool = True
+    node_properties: dict = field(default_factory=dict)  # custom properties of the layer tree node
+    order_index: int = -1                            # place in the custom layer order, -1 = none
     layer_xml: str = ""
     data_path: Optional[str] = None                  # GeoPackage with the memory layer features
     data_layer: Optional[QgsVectorLayer] = field(default=None, repr=False)  # in-memory fallback copy
     data_skipped: bool = False                       # memory layer too large, data not kept
     is_memory: bool = False
     feature_count: int = 0
+    subset: str = ""                                 # filter of a memory layer (not part of its XML)
     automatic: bool = False                          # snapshot of a removal outside the plugin
     relations: list[QgsRelation] = field(default_factory=list, repr=False)
     joins: list[tuple[str, QgsVectorLayerJoinInfo]] = field(default_factory=list, repr=False)
@@ -81,6 +92,12 @@ class BinEntry:
     layout_maps: list[tuple[str, str, int]] = field(default_factory=list)   # (layout, item uuid, index)
     group_layers: list[tuple[str, int]] = field(default_factory=list)       # (group layer id, index)
     virtual_dependents: list[str] = field(default_factory=list)
+    tree_group: Optional[tuple[list[str], list[int]]] = None   # group layer: the tree group it renders
+    atlases: list[tuple[str, bool]] = field(default_factory=list)           # (layout, atlas enabled)
+    tables: list[tuple[str, str, list, list]] = field(default_factory=list, repr=False)  # layout tables
+    snapping: Any = field(default=None, repr=False)
+    avoid_intersections: bool = False
+    terrain: bool = False
 
 
 @dataclass
@@ -112,8 +129,44 @@ def group_indices_of(node) -> list[int]:
     return out
 
 
+def group_states_of(node) -> list[tuple]:
+    """(checked, expanded, mutually exclusive) of every group of group_path_of(node)."""
+    out: list[tuple] = []
+    group = node.parent() if node is not None else None
+    while group is not None and group.parent() is not None:
+        out.append((group.itemVisibilityChecked(), group.isExpanded(), group.isMutuallyExclusive()))
+        group = group.parent()
+    out.reverse()
+    return out
+
+
+def mentions(layer: QgsVectorLayer, layer_id: str, name: str) -> bool:
+    """Whether the definition of a virtual layer contains the id or the name of another layer."""
+    text = unquote(layer.source()).lower()
+    return layer_id.lower() in text or (
+        bool(name) and re.search(r"(?<!\w)" + re.escape(name.lower()) + r"(?!\w)", text) is not None)
+
+
+def all_features(layer: QgsVectorLayer) -> QgsVectorLayer:
+    """The layer itself, or an unfiltered copy: a filter must not hide data that is about to be lost."""
+    if layer.providerType() != "memory" or not layer.subsetString():
+        return layer
+    if layer.isEditable():
+        # a clone has no unsaved edits, and the filter of a layer can't be changed while it is edited
+        provider, subset = layer.dataProvider(), layer.subsetString()
+        provider.setSubsetString("")
+        try:
+            return layer.materialize(QgsFeatureRequest())
+        finally:
+            provider.setSubsetString(subset)
+    copy = layer.clone()
+    copy.setSubsetString("")
+    return copy
+
+
 def write_vector_copy(layer: QgsVectorLayer, path: str, layer_name: str = "data") -> tuple[bool, str]:
     """Write `layer` into a GeoPackage. Returns (ok, error message)."""
+    layer = all_features(layer)
     options = QgsVectorFileWriter.SaveVectorOptions()
     options.driverName = "GPKG"
     options.layerName = layer_name
@@ -140,7 +193,6 @@ def write_vector_copy(layer: QgsVectorLayer, path: str, layer_name: str = "data"
 
 def short_error(message: str, limit: int = 300) -> str:
     """Collapse the per-feature error list of QgsVectorFileWriter into one readable line."""
-    import re
     text = " ".join((message or "").split())
     parts = [p.strip() for p in re.split(r"(?=Feature creation error)", text) if p.strip()]
     errors = [p for p in parts if p.startswith("Feature creation error")]
@@ -176,7 +228,8 @@ class RecycleBin(QObject):
         self.entries: list[BinEntry] = []
         self.max_entries = DEFAULT_MAX_ENTRIES
         # tracking (filled while QGIS is about to remove things)
-        self._pending_positions: dict[str, tuple[list[str], int, bool, list[int]]] = {}
+        self._pending_positions: dict[str, dict] = {}
+        self._removal_no = 0
         self._theme_cache: dict[str, list[tuple[str, dict]]] = {}
         self._theme_cache_dirty = False
         self.theme_cache_delay_ms = 1500
@@ -227,17 +280,32 @@ class RecycleBin(QObject):
                 # the layers are still in the project here: safe moment to refresh the theme cache
                 self._rebuild_theme_cache()
             children = node.children()
+            self._removal_no += 1
             for i in range(index_from, index_to + 1):
                 child = children[i]
                 layers = [child] if isinstance(child, QgsLayerTreeLayer) else child.findLayers()
                 for lnode in layers:
-                    parent = lnode.parent()
-                    idx = parent.children().index(lnode) if parent is not None else 0
-                    self._pending_positions[lnode.layerId()] = (group_path_of(lnode), idx,
-                                                                lnode.itemVisibilityChecked(),
-                                                                group_indices_of(lnode))
+                    self._pending_positions[lnode.layerId()] = self._position(lnode)
         except Exception as exc:  # noqa: BLE001 - tracking must never break QGIS
             log_warning(f"Layer tree position tracking failed: {exc}")
+
+    def _position(self, node) -> dict:
+        """BinEntry fields that describe a layer tree node."""
+        parent = node.parent()
+        root = self.project.layerTreeRoot()
+        order = [lyr.id() for lyr in root.customLayerOrder()] if root.hasCustomLayerOrder() else []
+        return {
+            "group_path": group_path_of(node),
+            "index": parent.children().index(node) if parent is not None else 0,
+            "group_indices": group_indices_of(node),
+            "group_states": group_states_of(node),
+            "removal_no": self._removal_no,
+            "visible": node.itemVisibilityChecked(),
+            "expanded": node.isExpanded(),
+            "node_properties": {k: node.customProperty(k) for k in node.customProperties()
+                                if not k.startswith("embedded")},
+            "order_index": order.index(node.layerId()) if node.layerId() in order else -1,
+        }
 
     def was_in_layer_tree(self, layer_id: str) -> bool:
         """True if the layer is (or was, just before this removal) shown in the Layers panel."""
@@ -282,6 +350,7 @@ class RecycleBin(QObject):
         project = self.project
         root = project.layerTreeRoot()
         stored: list[BinEntry] = []
+        self._removal_no += 1
         for lid in layer_ids:
             layer = project.mapLayer(lid)
             if layer is None:
@@ -292,14 +361,12 @@ class RecycleBin(QObject):
             node = root.findLayer(lid)
             if node is not None:
                 export_nodes = [node]
-                group_path = group_path_of(node)
-                parent = node.parent()
-                index = parent.children().index(node) if parent is not None else 0
-                visible = node.itemVisibilityChecked()
-                group_indices = group_indices_of(node)
+                position = self._position(node)
             else:
                 export_nodes = [QgsLayerTreeLayer(layer)]
-                group_path, index, visible, group_indices = self._pending_positions.get(lid, ([], 0, True, []))
+                position = self._pending_positions.get(lid)
+                if position is None:
+                    position = {"group_path": [], "index": 0, "in_tree": False}
             self._pending_positions.pop(lid, None)
             qlr = os.path.join(folder, "layer.qlr")
             res = QgsLayerDefinition.exportLayerDefinition(qlr, export_nodes)
@@ -314,13 +381,10 @@ class RecycleBin(QObject):
                 badges=classify(layer, project),
                 deleted_at=datetime.now(),
                 qlr_path=qlr,
-                group_path=list(group_path),
-                index=index,
-                group_indices=list(group_indices),
-                visible=visible,
                 layer_xml=_layer_xml(layer),
                 is_memory=layer.providerType() == "memory",
                 automatic=automatic,
+                **position,
             )
             if entry.is_memory and isinstance(layer, QgsVectorLayer):
                 self._store_memory_data(entry, layer, folder, feature_limit)
@@ -333,6 +397,8 @@ class RecycleBin(QObject):
 
     @staticmethod
     def _store_memory_data(entry: BinEntry, layer: QgsVectorLayer, folder: str, feature_limit: Optional[int]) -> None:
+        entry.subset = layer.subsetString()
+        layer = all_features(layer)
         entry.feature_count = layer.featureCount()
         if feature_limit is not None and entry.feature_count > feature_limit:
             entry.data_skipped = True
@@ -362,7 +428,7 @@ class RecycleBin(QObject):
                     for join in other.vectorJoins():
                         if join.joinLayerId() == lid:
                             entry.joins.append((other.id(), QgsVectorLayerJoinInfo(join)))
-                    if other.providerType() == "virtual" and lid in other.source():
+                    if other.providerType() == "virtual" and mentions(other, lid, entry.name):
                         entry.virtual_dependents.append(other.id())
                 group_cls = getattr(qcore, "QgsGroupLayer", None)
                 if group_cls is not None and isinstance(other, group_cls):
@@ -371,15 +437,41 @@ class RecycleBin(QObject):
                         entry.group_layers.append((other.id(), children.index(lid)))
             except Exception as exc:  # noqa: BLE001
                 log_warning(f"Snapshot of references from '{other.name()}' failed: {exc}")
+        profile_cls = getattr(qcore, "QgsLayoutItemElevationProfile", None)   # QGIS >= 3.30
         try:
             for layout in project.layoutManager().printLayouts():
                 for item in layout.items():
-                    if isinstance(item, qcore.QgsLayoutItemMap) and item.keepLayerSet():
+                    if (isinstance(item, qcore.QgsLayoutItemMap) and item.keepLayerSet()) or (
+                            profile_cls is not None and isinstance(item, profile_cls)):
                         ids = [lyr.id() for lyr in item.layers() if lyr is not None]
                         if lid in ids:
                             entry.layout_maps.append((layout.name(), item.uuid(), ids.index(lid)))
+                coverage = layout.atlas().coverageLayer()
+                if coverage is not None and coverage.id() == lid:
+                    entry.atlases.append((layout.name(), layout.atlas().enabled()))
+                for table in layout.multiFrames():
+                    if (isinstance(table, qcore.QgsLayoutItemAttributeTable) and table.vectorLayer() is not None
+                            and table.vectorLayer().id() == lid):
+                        entry.tables.append((layout.name(), table.uuid(), list(table.columns()),
+                                             list(table.sortColumns())))
         except Exception as exc:  # noqa: BLE001
             log_warning(f"Layout snapshot failed: {exc}")
+        try:
+            layer = project.mapLayer(lid)
+            for group in project.layerTreeRoot().findGroups(True):
+                if group.groupLayer() is not None and group.groupLayer().id() == lid:
+                    path, indices = group_path_of(group), group_indices_of(group)
+                    entry.tree_group = (path + [group.name()],
+                                        indices + [group.parent().children().index(group)])
+            if isinstance(layer, QgsVectorLayer):
+                if layer in project.snappingConfig().individualLayerSettings():
+                    entry.snapping = project.snappingConfig().individualLayerSettings(layer)
+                entry.avoid_intersections = layer in project.avoidIntersectionsLayers()
+            terrain = project.elevationProperties().terrainProvider()
+            if terrain is not None and hasattr(terrain, "layer"):
+                entry.terrain = terrain.layer() is not None and terrain.layer().id() == lid
+        except Exception as exc:  # noqa: BLE001
+            log_warning(f"Project settings snapshot failed: {exc}")
         entry.themes = list(self._theme_cache.get(lid, []))
 
     def _evict(self) -> None:
@@ -395,35 +487,46 @@ class RecycleBin(QObject):
                 self._delete_files(entry)
 
     # ------------------------------------------------------------------ restore
-    def _ensure_group(self, path: list[str], indices: Optional[list[int]] = None) -> QgsLayerTreeGroup:
+    def _ensure_group(self, path: list[str], indices: Optional[list[int]] = None,
+                      states: Optional[list[tuple]] = None) -> QgsLayerTreeGroup:
         """Find the group path, recreating missing groups at their original position."""
         group = self.project.layerTreeRoot()
         for level, name in enumerate(path):
             child = None
-            for c in group.children():
-                if isinstance(c, QgsLayerTreeGroup) and c.name() == name:
-                    child = c
-                    break
+            same_name = [c for c in group.children() if isinstance(c, QgsLayerTreeGroup) and c.name() == name]
+            if same_name:
+                child = same_name[0]
+                if len(same_name) > 1 and indices and level < len(indices) and indices[level] < len(group.children()):
+                    original = group.children()[indices[level]]
+                    if original in same_name:
+                        child = original
             if child is None:
                 if indices and level < len(indices):
                     child = group.insertGroup(min(indices[level], len(group.children())), name)
                 else:
                     child = group.addGroup(name)
+                if states and level < len(states):
+                    checked, expanded, exclusive = states[level]
+                    child.setIsMutuallyExclusive(exclusive)
+                    child.setItemVisibilityChecked(checked)
+                    child.setExpanded(expanded)
             group = child
         return group
 
     def restore(self, entry_ids: list[str]) -> RestoreResult:
         result = RestoreResult()
         by_id = {e.entry_id: e for e in self.entries}
-        # restore in original order (lower index first) so positions are reproduced
-        todo = sorted((by_id[i] for i in entry_ids if i in by_id), key=lambda e: (len(e.group_path), e.index))
+        # the last removal first, and top to bottom within a removal, so positions are reproduced
+        todo = sorted((by_id[i] for i in entry_ids if i in by_id),
+                      key=lambda e: (-e.removal_no, [*e.group_indices, e.index]))
         from . import locks
         locked = locks.locked_ids(self.project)
         done: list[tuple[BinEntry, Any]] = []
         # 1. layers first, so references between restored layers can be rebuilt afterwards
+        added = self._read_layers(todo)
         for entry in todo:
             try:
-                layer = self._restore_layer(entry, result)
+                layer = self._restore_layer(entry, project_layer=added.get(entry.layer_id), result=result)
                 result.restored.append(layer.id())
                 if layer.id() != entry.layer_id:
                     result.new_ids[entry.layer_id] = layer.id()
@@ -438,6 +541,9 @@ class RecycleBin(QObject):
             self._restore_project_state(entry, layer, result)
             self.entries.remove(entry)
             self._delete_files(entry)
+        self._restore_layer_order(done)
+        self._reload_virtual_layers({result.new_ids.get(vid, vid) for entry, _layer in done
+                                     for vid in entry.virtual_dependents})
         if result.new_ids:
             result.notes.append(tr("Néhány réteg új azonosítót kapott; az ezekre mutató hivatkozások egy része "
                                    "nem állt vissza."))
@@ -445,54 +551,108 @@ class RecycleBin(QObject):
         self.changed.emit()
         return result
 
-    def _restore_layer(self, entry: BinEntry, result: RestoreResult):
+    def _read_layers(self, entries: list[BinEntry]) -> dict[str, Any]:
+        """Add the layers to the project from their saved XML, with their original id. Returns them by id."""
         project = self.project
-        group = self._ensure_group(entry.group_path, entry.group_indices)
-        node = None
-        # a) same id from the saved layer XML
-        if entry.layer_xml and project.mapLayer(entry.layer_id) is None and hasattr(project, "readLayer"):
-            doc = QDomDocument("qgis")
-            doc.setContent(entry.layer_xml)
-            try:
-                ok = project.readLayer(doc.documentElement())
-            except Exception as exc:  # noqa: BLE001
-                log_warning(f"readLayer failed for '{entry.name}': {exc}")
-                ok = False
-            if ok and project.mapLayer(entry.layer_id) is not None:
-                layer = project.mapLayer(entry.layer_id)
-                node = project.layerTreeRoot().findLayer(entry.layer_id)
-                if node is None:
-                    node = group.insertLayer(0, layer)
-        # b) fallback: the QLR (QGIS may assign a new id)
-        if node is None:
-            before = {n.layerId() for n in group.findLayers()}
-            res = QgsLayerDefinition.loadLayerDefinition(entry.qlr_path, project, group)
-            ok, msg = (res if isinstance(res, tuple) else (res, ""))
-            if not ok:
-                raise RuntimeError(msg or tr("a rétegdefiníció nem tölthető be"))
-            new_nodes = [n for n in group.findLayers() if n.layerId() not in before]
-            if not new_nodes:
-                raise RuntimeError(tr("a visszaállított réteg nem található"))
-            node = new_nodes[0]
-        # move to the original position
-        parent = node.parent()
-        index = max(0, min(entry.index, len(group.children()) - (1 if parent is group else 0)))
-        if parent is not group or group.children().index(node) != index:
-            clone = node.clone()
-            group.insertChildNode(index, clone)
-            parent.removeChildNode(node)
-            node = clone
-        node.setItemVisibilityChecked(entry.visible)
-        layer = node.layer()
+        added: dict[str, Any] = {}
+        # the layers are put into the layer tree afterwards, at their original position
+        bridge = project.layerTreeRegistryBridge()
+        enabled = bridge.isEnabled()
+        bridge.setEnabled(False)
+        try:
+            # virtual layers last: they can only be loaded once their sources are there
+            for entry in sorted(entries, key=lambda e: '>virtual</provider>' in e.layer_xml):
+                if not entry.layer_xml or project.mapLayer(entry.layer_id) is not None:
+                    continue
+                doc = QDomDocument("qgis")
+                doc.setContent(entry.layer_xml)
+                try:
+                    # False for a layer with an unavailable source too, although that one is added as well
+                    project.readLayer(doc.documentElement())
+                except Exception as exc:  # noqa: BLE001
+                    log_warning(f"readLayer failed for '{entry.name}': {exc}")
+                if project.mapLayer(entry.layer_id) is not None:
+                    added[entry.layer_id] = project.mapLayer(entry.layer_id)
+            for layer in added.values():
+                layer.resolveReferences(project)   # children of a group layer
+        finally:
+            bridge.setEnabled(enabled)
+        return added
+
+    def _restore_layer(self, entry: BinEntry, project_layer, result: RestoreResult):
+        layer = project_layer
+        node = self.project.layerTreeRoot().findLayer(entry.layer_id) if layer is not None else None
+        if layer is None or entry.in_tree:
+            group = self._ensure_group(entry.group_path, entry.group_indices, entry.group_states)
+            # a) same id from the saved layer XML
+            if layer is not None and node is None:
+                node = group.insertLayer(max(0, min(entry.index, len(group.children()))), layer)
+            # b) fallback: the QLR (QGIS may assign a new id)
+            elif layer is None:
+                node = self._load_qlr(entry, group)
+                layer = node.layer()
         if layer is None:
             raise RuntimeError(tr("a visszaállított réteg érvénytelen"))
+        if node is not None:
+            node.setItemVisibilityChecked(entry.visible)
+            for key, value in entry.node_properties.items():
+                node.setCustomProperty(key, value)
+            node.setExpanded(entry.expanded)
         if entry.is_memory and isinstance(layer, QgsVectorLayer):
             if entry.data_skipped:
                 result.notes.append(tr("{n}: a memóriaréteg túl nagy volt, ezért csak a definíciója állt vissza, "
                                        "az adatai nem.").format(n=entry.name))
             else:
                 self._restore_memory_data(entry, layer, result)
+            if entry.subset:
+                layer.setSubsetString(entry.subset)
         return layer
+
+    def _load_qlr(self, entry: BinEntry, group: QgsLayerTreeGroup) -> QgsLayerTreeLayer:
+        before = {n.layerId() for n in group.findLayers()}
+        res = QgsLayerDefinition.loadLayerDefinition(entry.qlr_path, self.project, group)
+        ok, msg = (res if isinstance(res, tuple) else (res, ""))
+        if not ok:
+            raise RuntimeError(msg or tr("a rétegdefiníció nem tölthető be"))
+        new_nodes = [n for n in group.findLayers() if n.layerId() not in before]
+        if not new_nodes:
+            raise RuntimeError(tr("a visszaállított réteg nem található"))
+        node = new_nodes[0]
+        # move to the original position
+        parent = node.parent()
+        others = [c for c in group.children() if c != node]
+        index = max(0, min(entry.index, len(others)))
+        if parent is not group or group.children().index(node) != index:
+            clone = node.clone()
+            group.insertChildNode(group.children().index(others[index]) if index < len(others) else -1, clone)
+            parent.removeChildNode(node)
+            node = clone
+        return node
+
+    def _restore_layer_order(self, done: list) -> None:
+        """Put the layers back to their place in the custom layer order (QGIS adds them at the end)."""
+        root = self.project.layerTreeRoot()
+        if not root.hasCustomLayerOrder():
+            return
+        for entry, layer in sorted(done, key=lambda d: (-d[0].removal_no, d[0].order_index)):
+            order = list(root.customLayerOrder())
+            if entry.order_index >= 0 and layer in order:
+                order.remove(layer)
+                order.insert(min(entry.order_index, len(order)), layer)
+                root.setCustomLayerOrder(order)
+
+    def _reload_virtual_layers(self, layer_ids: set) -> None:
+        """Reload virtual layers whose source came back, the ones used by other virtual layers first."""
+        waiting = [lyr for lyr in map(self.project.mapLayer, layer_ids) if isinstance(lyr, QgsVectorLayer)]
+        while waiting:
+            vlayer = next((v for v in waiting
+                           if not any(mentions(v, o.id(), o.name()) for o in waiting if o is not v)), waiting[0])
+            waiting.remove(vlayer)
+            try:
+                vlayer.setDataSource(vlayer.source(), vlayer.name(), vlayer.providerType())
+                vlayer.triggerRepaint()
+            except Exception as exc:  # noqa: BLE001
+                log_warning(f"Virtual layer reload failed: {exc}")
 
     def _restore_project_state(self, entry: BinEntry, layer, result: RestoreResult) -> None:
         project = self.project
@@ -505,7 +665,8 @@ class RecycleBin(QObject):
         rm = project.relationManager()
         for rel in entry.relations:
             try:
-                if rm.relation(rel.id()).isValid():
+                # not rm.relation(id): QGIS crashes on it when the id is gone and a polymorphic relation exists
+                if rel.id() in rm.relations():
                     continue
                 new_rel = QgsRelation(rel)
                 new_rel.setReferencingLayer(fix(rel.referencingLayerId()))
@@ -514,6 +675,15 @@ class RecycleBin(QObject):
                     rm.addRelation(new_rel)
             except Exception as exc:  # noqa: BLE001
                 log_warning(f"Relation restore failed: {exc}")
+        try:
+            # QGIS keeps a polymorphic relation when its child layer is removed, but as an invalid one
+            for rel in rm.polymorphicRelations().values():
+                if rel.referencingLayerId() == old and not rel.isValid():
+                    new_rel = QgsPolymorphicRelation(rel)
+                    new_rel.setReferencingLayer(lid)
+                    rm.addPolymorphicRelation(new_rel)
+        except Exception as exc:  # noqa: BLE001
+            log_warning(f"Polymorphic relation restore failed: {exc}")
         for dep_id, join in entry.joins:
             dep = project.mapLayer(fix(dep_id))
             if not isinstance(dep, QgsVectorLayer):
@@ -559,6 +729,8 @@ class RecycleBin(QObject):
                     item.refresh()
             except Exception as exc:  # noqa: BLE001
                 log_warning(f"Layout restore failed: {exc}")
+        self._restore_layout_uses(entry, layer)
+        self._restore_project_settings(entry, layer)
         for group_id, idx in entry.group_layers:
             try:
                 group_layer = project.mapLayer(fix(group_id))
@@ -570,14 +742,57 @@ class RecycleBin(QObject):
                     group_layer.setChildLayers(children)
             except Exception as exc:  # noqa: BLE001
                 log_warning(f"Group layer restore failed: {exc}")
-        for vid in entry.virtual_dependents:
-            vlayer = project.mapLayer(fix(vid))
-            if isinstance(vlayer, QgsVectorLayer):
-                try:
-                    vlayer.setDataSource(vlayer.source(), vlayer.name(), vlayer.providerType())
-                    vlayer.triggerRepaint()
-                except Exception as exc:  # noqa: BLE001
-                    log_warning(f"Virtual layer reload failed: {exc}")
+        if entry.tree_group is not None:
+            try:
+                self._ensure_group(*entry.tree_group).setGroupLayer(layer)
+            except Exception as exc:  # noqa: BLE001
+                log_warning(f"Rendering the group as a layer could not be restored: {exc}")
+
+    def _restore_layout_uses(self, entry: BinEntry, layer) -> None:
+        """Atlas coverage, attribute tables and the entries of manually edited legends."""
+        manager = self.project.layoutManager()
+        try:
+            for layout_name, enabled in entry.atlases:
+                layout = manager.layoutByName(layout_name)
+                if layout is not None and layout.atlas().coverageLayer() is None:
+                    layout.atlas().setCoverageLayer(layer)
+                    layout.atlas().setEnabled(enabled)
+            for layout_name, uuid_, columns, sort_columns in entry.tables:
+                layout = manager.layoutByName(layout_name)
+                table = layout.multiFrameByUuid(uuid_) if layout is not None else None
+                if table is not None and table.vectorLayer() is None:
+                    table.setVectorLayer(layer)
+                    table.setColumns(columns)
+                    table.setSortColumns(sort_columns)
+                    table.refresh()
+            for layout in manager.printLayouts():
+                for item in layout.items():
+                    if isinstance(item, qcore.QgsLayoutItemLegend) and not item.autoUpdateModel():
+                        # QGIS keeps the entry of a removed layer there, but without the layer
+                        root = item.model().rootGroup()
+                        if any(n.layer() is None and n.layerId() == layer.id() for n in root.findLayers()):
+                            root.resolveReferences(self.project)
+                            item.updateLegend()
+        except Exception as exc:  # noqa: BLE001
+            log_warning(f"Layout restore failed: {exc}")
+
+    def _restore_project_settings(self, entry: BinEntry, layer) -> None:
+        project = self.project
+        try:
+            if entry.snapping is not None:
+                config = project.snappingConfig()
+                config.setIndividualLayerSettings(layer, entry.snapping)
+                project.setSnappingConfig(config)
+            if entry.avoid_intersections and layer not in project.avoidIntersectionsLayers():
+                project.setAvoidIntersectionsLayers(project.avoidIntersectionsLayers() + [layer])
+            if entry.terrain:
+                terrain = project.elevationProperties().terrainProvider()
+                if terrain is not None and hasattr(terrain, "layer") and terrain.layer() is None:
+                    terrain = terrain.clone()
+                    terrain.setLayer(layer)
+                    project.elevationProperties().setTerrainProvider(terrain)
+        except Exception as exc:  # noqa: BLE001
+            log_warning(f"Project settings restore failed: {exc}")
 
     @staticmethod
     def _restore_memory_data(entry: BinEntry, layer: QgsVectorLayer, result: RestoreResult) -> None:
@@ -596,7 +811,7 @@ class RecycleBin(QObject):
         features = []
         for src in source.getFeatures():
             feat = QgsFeature(fields)
-            if src.hasGeometry():
+            if src.hasGeometry() and not src.geometry().isEmpty():   # GeoPackage stores no geometry as empty
                 feat.setGeometry(src.geometry())
             attrs = [None] * fields.count()
             for dst_idx, src_idx in mapping:

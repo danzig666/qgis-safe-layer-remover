@@ -15,6 +15,7 @@ from qgis.PyQt.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPushButton,
     QFrame,
     QTextBrowser,
@@ -197,6 +198,15 @@ class ConfirmDialog(QDialog):
         folder = QFileDialog.getExistingDirectory(self, tr("Mentési mappa"), self.memory_dir.text())
         if folder:
             self.memory_dir.setText(folder)
+
+    def accept(self) -> None:
+        if self.has_memory and self.cb_memory.isChecked() and not self.memory_dir.text().strip():
+            QMessageBox.warning(self, tr("Rétegek törlése"),
+                                tr("Add meg a mappát, ahová a memóriarétegek adatai kerüljenek, vagy kapcsold ki "
+                                   "a mentésüket."))
+            self.memory_dir.setFocus()
+            return
+        super().accept()
 
     def options(self) -> RemovalOptions:
         save_dir = None

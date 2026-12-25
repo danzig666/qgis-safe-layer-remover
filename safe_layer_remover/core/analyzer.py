@@ -334,6 +334,10 @@ class DependencyAnalyzer:
         project = self.project
         settings = self.settings()
         layout_sig = self._layouts_signature(project)
+        if force:
+            # QGIS sends no style signal for some changes (labels, diagram settings): read every layer again
+            self.xml_cache.clear()
+            self.derived_cache.clear()
         collected = force or self._needs_collect(project, settings, layout_sig)
         if collected:
             self._collect(project, settings, layout_sig)

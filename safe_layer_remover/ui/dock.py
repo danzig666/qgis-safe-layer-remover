@@ -116,6 +116,7 @@ class SafeLayerRemoverWindow(QWidget):
         self._chain_root: Optional[str] = None
         self._last_duration = 0.0
         self.own_removal = False   # True while this dock removes layers (for the sentinel)
+        self._refreshing = False   # True while the list is rebuilt (its current row is not the user's choice)
 
         self._build_ui()
         self._build_shortcuts()
@@ -225,6 +226,7 @@ class SafeLayerRemoverWindow(QWidget):
         self.model = LayerTreeModel(self)
         self.proxy = LayerFilterProxy(self)
         self.proxy.setSourceModel(self.model)
+        self.model.is_shown = lambda item: self.proxy.mapFromSource(item.index()).isValid()
         self.view = QTreeView()
         self.view.setModel(self.proxy)
         self.view.setUniformRowHeights(True)
@@ -463,6 +465,7 @@ class SafeLayerRemoverWindow(QWidget):
             self._chain_root = None
 
         self.view.setUpdatesEnabled(False)
+        self._refreshing = True
         try:
             self.model.rebuild(QgsProject.instance(), analysis, checked)
             self._restore_expansion()
@@ -478,6 +481,7 @@ class SafeLayerRemoverWindow(QWidget):
                     self.detail.clear()
             self.view.verticalScrollBar().setValue(scroll)
         finally:
+            self._refreshing = False
             self.view.setUpdatesEnabled(True)
         self._update_selection_status()
         self._update_lock_buttons()
@@ -663,7 +667,7 @@ class SafeLayerRemoverWindow(QWidget):
             return
         self.detail.show_layer(info, self.analysis, self.analysis.settings.get("show_info_items", False),
                                self.analysis.settings.get("show_theme_membership", True))
-        if self.analysis.settings.get("sync_selection", True):
+        if self.analysis.settings.get("sync_selection", True) and not self._refreshing:
             self._sync_layer_tree(lid)
 
     def _sync_layer_tree(self, layer_id: str) -> None:
@@ -962,7 +966,8 @@ class SafeLayerRemoverWindow(QWidget):
             self._push(f"{msg} {text}", Qgis.MessageLevel.Warning)
             return False
 
-        if not self._handle_unsaved_edits(ids):
+        to_roll_back = self._handle_unsaved_edits(ids)
+        if to_roll_back is None:
             return False
         # unsaved edits may have changed the warnings: evaluate again
         ok, res, analysis = self.remover.recheck(ids)
@@ -978,6 +983,8 @@ class SafeLayerRemoverWindow(QWidget):
 
         self.own_removal = True
         try:
+            for layer in to_roll_back:   # only now: until the confirmation the user can still cancel
+                layer.rollBack()
             outcome = self.remover.remove(ids, options, force_recheck=False)
         except Exception as exc:  # noqa: BLE001
             self._push(tr("A törlés sikertelen: {e}").format(e=exc), Qgis.MessageLevel.Critical)
@@ -999,8 +1006,10 @@ class SafeLayerRemoverWindow(QWidget):
         self.refresh()
         return True
 
-    def _handle_unsaved_edits(self, ids: list[str]) -> bool:
+    def _handle_unsaved_edits(self, ids: list[str]) -> Optional[list[QgsVectorLayer]]:
+        """Save or discard? Returns the layers whose edits are to be discarded, None = cancelled."""
         project = QgsProject.instance()
+        discard: list[QgsVectorLayer] = []
         for lid in ids:
             layer = project.mapLayer(lid)
             if not isinstance(layer, QgsVectorLayer) or not (layer.isEditable() and layer.isModified()):
@@ -1021,12 +1030,12 @@ class SafeLayerRemoverWindow(QWidget):
                 if not layer.commitChanges():
                     self._push(tr("A(z) {n} réteg módosításai nem menthetők: {e}")
                                .format(n=layer.name(), e="; ".join(layer.commitErrors())), Qgis.MessageLevel.Critical)
-                    return False
+                    return None
             elif answer == QMessageBox.StandardButton.Discard:
-                layer.rollBack()
+                discard.append(layer)
             else:
-                return False
-        return True
+                return None
+        return discard
 
     def _undo(self, batch_id: str, widget=None) -> None:
         entries = self.recycle_bin.batch(batch_id)

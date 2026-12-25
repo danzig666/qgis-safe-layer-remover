@@ -48,6 +48,7 @@ class LayerTreeModel(QStandardItemModel):
         self.group_expanded: dict[str, bool] = {}   # group key -> layer tree expanded state
         self.uncertain_is_blocked = True
         self.analysis: Optional[AnalysisResult] = None
+        self.is_shown = lambda item: True   # set by the window: False for rows hidden by the filters
         self.itemChanged.connect(self._on_item_changed)
 
     # ------------------------------------------------------------------
@@ -277,11 +278,15 @@ class LayerTreeModel(QStandardItemModel):
         self._guard = True
         try:
             if item.data(IS_GROUP_ROLE):
-                state = item.checkState()
-                for child in self._descendant_layers(item):
-                    if state == _CHECKED:
-                        if child.data(REMOVABLE_ROLE):
-                            child.setCheckState(_CHECKED)
+                layers = self._descendant_layers(item)
+                # what you act on is what you see: layers hidden by a filter are not marked for removal
+                to_check = [c for c in layers if c.data(REMOVABLE_ROLE) and self.is_shown(c)]
+                # a click on a partially checked group arrives as "checked"; when there is nothing left
+                # to check in it (the rest is not removable), the click clears the group
+                check = item.checkState() == _CHECKED and any(c.checkState() != _CHECKED for c in to_check)
+                for child in to_check if check else layers:
+                    if check:
+                        child.setCheckState(_CHECKED)
                     else:
                         child.setCheckState(_UNCHECKED)
                         self._apply_checkable(child, bool(child.data(REMOVABLE_ROLE)))

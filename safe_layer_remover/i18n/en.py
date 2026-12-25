@@ -282,6 +282,8 @@ EN: dict[str, str] = {
     "Mégse": "Cancel",
     "Törlés ({n})": "Remove ({n})",
     "Mentési mappa": "Save folder",
+    "Add meg a mappát, ahová a memóriarétegek adatai kerüljenek, vagy kapcsold ki a mentésüket.":
+        "Choose the folder for the data of the memory layers, or turn off saving them.",
 
     # --- recycle bin widget ---------------------------------------------------
     "A törölt rétegek a munkamenet végéig (vagy másik projekt megnyitásáig) visszaállíthatók, a memóriarétegek adataival együtt.":

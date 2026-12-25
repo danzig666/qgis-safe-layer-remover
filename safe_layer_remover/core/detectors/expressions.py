@@ -25,6 +25,14 @@ LAYER_FUNCTIONS = {
     "overlay_touches", "overlay_within", "overlay_disjoint", "overlay_nearest",
     "overlay_equals_exact", "overlay_equals_fuzzy", "overlay_equals_topological",
     "layer_property", "is_layer_visible", "decode_uri",
+    "raster_value", "raster_statistic", "raster_attributes",
+    "is_feature_valid", "is_attribute_valid", "num_selected",
+    "represent_attributes", "display_expression", "maptip", "is_selected",
+}
+# functions whose layer argument is optional: (its position, number of arguments from which it is given)
+OPTIONAL_LAYER_ARGS = {
+    "is_feature_valid": (0, 1), "is_attribute_valid": (1, 2), "num_selected": (0, 1),
+    "represent_attributes": (0, 2), "display_expression": (0, 2), "maptip": (0, 2), "is_selected": (0, 2),
 }
 RELATION_FUNCTIONS = {"relation_aggregate"}  # first argument: relation id
 
@@ -241,8 +249,13 @@ class ExpressionDetector(BaseDetector):
             args = node.args().list() if node.args() is not None else []
             if not args:
                 continue
-            arg = args[0]
+            position, min_count = OPTIONAL_LAYER_ARGS.get(fn, (0, 1))
+            if len(args) < min_count:
+                continue   # used on the current layer
+            arg = args[position]
             is_literal = _NodeLiteral is not None and isinstance(arg, _NodeLiteral)
+            if fn in OPTIONAL_LAYER_ARGS and not is_literal:
+                continue   # practically always @layer, the current layer
             detail = f"{detail_base} ({fn})"
             if fn in RELATION_FUNCTIONS:
                 rel_id = str(arg.value()) if is_literal else ""
